@@ -101,17 +101,29 @@ def train_textFusionUNet(args,epochs,
     for epoch in range(1, epochs + 1):
         unet_model.train()
         clip_head.train()
+
         if unet_discriminator is not None:
             unet_discriminator.train()
+
         epoch_loss = 0.0
 
         for i, batch in enumerate(train_loader):
-            images = batch['image'].to(device, dtype=torch.float32, memory_format=torch.channels_last)
+            images = batch['image'].to(
+                device,
+                dtype=torch.float32,
+                memory_format=torch.channels_last
+            )
             true_masks = batch['mask'].to(device, dtype=torch.long)
             knowledge = batch['knowledge']
 
-            text_tokens = clip.tokenize(knowledge,truncate=True).to(device)
-            imgs_clip_pre = torch.stack([preprocess_clip(to_pil_image(img.cpu())).to(device) for img in images])
+            text_tokens = clip.tokenize(
+                knowledge, truncate=True
+            ).to(device)
+
+            imgs_clip_pre = torch.stack([
+                preprocess_clip(to_pil_image(img.cpu())).to(device)
+                for img in images
+            ])
 
             with torch.no_grad():
                 text_feats = clip_model.encode_text(text_tokens)
@@ -119,42 +131,90 @@ def train_textFusionUNet(args,epochs,
 
             text_feats = F.normalize(text_feats.float(), dim=-1)
             image_feats = F.normalize(image_feats.float(), dim=-1)
+
             alpha = 0.25
-            fused_feats = F.normalize(alpha * image_feats + (1 - alpha) * text_feats, dim=-1)
+
+            fused_feats = F.normalize(
+                alpha * image_feats + (1 - alpha) * text_feats,
+                dim=-1
+            )
 
             with torch.no_grad():
                 clip_feats_for_unet = clip_head(fused_feats)
 
-            with torch.autocast(device.type if device.type != 'mps' else 'cpu', enabled=amp):
+            if unet_discriminator is not None:
+                for p in unet_discriminator.parameters():
+                    p.requires_grad_(False)
+
+            with torch.autocast(
+                device.type if device.type != 'mps' else 'cpu',
+                enabled=amp
+            ):
                 masks_pred = unet_model(images, clip_feats_for_unet)
 
                 if args.classes == 1:
                     true_mask = true_masks.float().unsqueeze(1)
+
                     seg_loss = criterion(masks_pred, true_mask) + dice_loss(
-                        torch.sigmoid(masks_pred).squeeze(1), true_mask.squeeze(1))
+                        torch.sigmoid(masks_pred).squeeze(1),
+                        true_mask.squeeze(1)
+                    )
+
                     pred_mask_for_D = torch.sigmoid(masks_pred)
+
                 else:
-                    true_mask_1hot = F.one_hot(true_masks, args.classes).permute(0, 3, 1, 2).float()
+                    true_mask_1hot = F.one_hot(
+                        true_masks, args.classes
+                    ).permute(0, 3, 1, 2).float()
+
                     seg_loss = criterion(masks_pred, true_masks) + dice_loss(
-                        F.softmax(masks_pred, dim=1), true_mask_1hot, multiclass=True)
-                    pred_mask_for_D = F.softmax(masks_pred, dim=1)[:, :1, :, :]
+                        F.softmax(masks_pred, dim=1),
+                        true_mask_1hot,
+                        multiclass=True
+                    )
+
+                    pred_mask_for_D = (
+                        1 - F.softmax(masks_pred, dim=1)[:, :1, :, :]
+                    )
 
                 if unet_discriminator is not None:
-                    real_in = torch.cat([images, true_masks.float().unsqueeze(1)], dim=1)
-                    fake_in = torch.cat([images, pred_mask_for_D], dim=1)
-                    d_real = unet_discriminator(real_in,text_feats)
-                    d_fake = unet_discriminator(fake_in,text_feats)
-                    adv_loss = (bce_loss(d_real, torch.ones_like(d_real)) +
-                              bce_loss(d_fake, torch.zeros_like(d_fake))) / 2
+
+                    fake_in = torch.cat(
+                        [images, pred_mask_for_D],
+                        dim=1
+                    )
+
+                    d_fake = unet_discriminator(
+                        fake_in,
+                        text_feats
+                    )
+
+                    with torch.autocast(
+                        device.type if device.type != 'mps' else 'cpu',
+                        enabled=False
+                    ):
+                        d_fake = d_fake.float()
+                        
+                        adv_loss = bce_loss(
+                            d_fake,
+                            torch.ones_like(d_fake)
+                        )
+
                 else:
                     adv_loss = torch.tensor(0.0, device=device)
 
                 unet_loss = seg_loss + lambda_adv * adv_loss
 
             unet_optimizer.zero_grad(set_to_none=True)
+
             grad_scaler.scale(unet_loss).backward()
             grad_scaler.unscale_(unet_optimizer)
-            torch.nn.utils.clip_grad_norm_(unet_model.parameters(), gradient_clipping)
+
+            torch.nn.utils.clip_grad_norm_(
+                unet_model.parameters(),
+                gradient_clipping
+            )
+
             grad_scaler.step(unet_optimizer)
             grad_scaler.update()
 
@@ -162,36 +222,85 @@ def train_textFusionUNet(args,epochs,
                 p.requires_grad = False
 
             clip_feats = clip_head(fused_feats)
-            with torch.autocast(device.type if device.type != 'mps' else 'cpu', enabled=amp):
+
+            with torch.autocast(
+                device.type if device.type != 'mps' else 'cpu',
+                enabled=amp
+            ):
                 masks_pred_clip = unet_model(images, clip_feats)
 
                 if args.classes == 1:
                     true_mask = true_masks.float().unsqueeze(1)
-                    seg_loss_clip = criterion(masks_pred_clip, true_mask) + dice_loss(
-                        torch.sigmoid(masks_pred_clip).squeeze(1), true_mask.squeeze(1))
+
+                    seg_loss_clip = criterion(
+                        masks_pred_clip, true_mask
+                    ) + dice_loss(
+                        torch.sigmoid(masks_pred_clip).squeeze(1),
+                        true_mask.squeeze(1)
+                    )
+
                 else:
-                    true_mask_1hot = F.one_hot(true_masks, args.classes).permute(0, 3, 1, 2).float()
-                    seg_loss_clip = criterion(masks_pred_clip, true_masks) + dice_loss(
-                        F.softmax(masks_pred_clip, dim=1), true_mask_1hot, multiclass=True)
+                    true_mask_1hot = F.one_hot(
+                        true_masks, args.classes
+                    ).permute(0, 3, 1, 2).float()
+
+                    seg_loss_clip = criterion(
+                        masks_pred_clip, true_masks
+                    ) + dice_loss(
+                        F.softmax(masks_pred_clip, dim=1),
+                        true_mask_1hot,
+                        multiclass=True
+                    )
 
             clip_head_optimizer.zero_grad(set_to_none=True)
+
             grad_scaler.scale(seg_loss_clip).backward()
             grad_scaler.unscale_(clip_head_optimizer)
-            torch.nn.utils.clip_grad_norm_(clip_head.parameters(), gradient_clipping)
+
+            torch.nn.utils.clip_grad_norm_(
+                clip_head.parameters(),
+                gradient_clipping
+            )
+
             grad_scaler.step(clip_head_optimizer)
             grad_scaler.update()
 
             for p in unet_model.parameters():
                 p.requires_grad = True
 
+
             if unet_discriminator is not None:
+
+                for p in unet_discriminator.parameters():
+                    p.requires_grad_(True)
+
                 unet_discriminator.zero_grad()
-                real_in = torch.cat([images, true_masks.float().unsqueeze(1)], dim=1)
-                fake_in = torch.cat([images, pred_mask_for_D.detach()], dim=1)
-                d_real = unet_discriminator(real_in,text_feats)
-                d_fake = unet_discriminator(fake_in,text_feats)
-                d_loss = (bce_loss(d_real, torch.ones_like(d_real)) +
-                          bce_loss(d_fake, torch.zeros_like(d_fake))) / 2
+
+                if args.classes == 1:
+                    real_mask_for_D = true_masks.float().unsqueeze(1)
+                else:
+                    real_mask_for_D = (
+                        true_masks > 0
+                    ).float().unsqueeze(1)
+
+                real_in = torch.cat(
+                    [images, real_mask_for_D],
+                    dim=1
+                )
+
+                fake_in = torch.cat(
+                    [images, pred_mask_for_D.detach()],
+                    dim=1
+                )
+
+                d_real = unet_discriminator(real_in, text_feats)
+                d_fake = unet_discriminator(fake_in, text_feats)
+
+                d_loss = (
+                    bce_loss(d_real, torch.ones_like(d_real)) +
+                    bce_loss(d_fake, torch.zeros_like(d_fake))
+                ) / 2
+
                 d_loss.backward()
                 d_optimizer.step()
 
